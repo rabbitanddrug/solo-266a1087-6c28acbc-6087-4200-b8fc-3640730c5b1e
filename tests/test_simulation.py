@@ -188,6 +188,161 @@ class SimulationTest(unittest.TestCase):
             for p in packets:
                 self.assertLessEqual(simmod.wire.packet_size(p), limit)
 
+    # ------------------------- switch / batching edge cases ----------------- #
+
+    def test_rapid_consecutive_switches_follow_last_one_only(self):
+        self.sim.set_limit("primary", 100)
+        self.sim.set_limit("backup", 700)
+        self.sim.start_batch(40)
+        wait_for(lambda: self.snap()["sender"]["probes_acked"] > 0, timeout=10)
+
+        # Cut over and over, ending back on the primary line.
+        for key in ("backup", "primary", "backup", "primary"):
+            self.sim.switch_tunnel(key)
+            time.sleep(0.02)
+
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=30)
+        s = self.snap()
+        # The panel must report the line that was actually chosen last, and
+        # the published size must come from a probe on that line -- never a
+        # leftover result from the backup probe.
+        self.assertEqual(s["active_tunnel"], "primary")
+        self.assertEqual(s["sender"]["confirmed_tunnel"], "primary")
+        self.assertGreater(s["sender"]["confirmed_limit"], 0)
+        self.assertLessEqual(s["sender"]["confirmed_limit"], 100)
+        self.assertEqual(s["center"]["unique_records"], 40)
+        self.assertEqual(s["sender"]["confirmed"], 40)
+
+    def test_switch_back_to_original_line_reprobes(self):
+        self.sim.set_limit("primary", 100)
+        self.sim.set_limit("backup", 700)
+        self.sim.start_batch(30)
+        wait_for(lambda: self.snap()["sender"]["probes_acked"] > 0, timeout=10)
+        primary_probes = self.snap()["sender"]["probes_sent"]
+
+        self.sim.switch_tunnel("backup")
+        wait_for(lambda: self.snap()["sender"]["confirmed_tunnel"] == "backup", timeout=15)
+        backup_limit = self.snap()["sender"]["confirmed_limit"]
+        self.assertGreater(backup_limit, 100)
+
+        self.sim.switch_tunnel("primary")
+        wait_for(
+            lambda: self.snap()["sender"]["confirmed_tunnel"] == "primary"
+            and self.snap()["sender"]["status"] == "done",
+            timeout=30,
+        )
+        s = self.snap()
+        self.assertLessEqual(s["sender"]["confirmed_limit"], 100)
+        # Cutting back is a switch, so it must have probed again.
+        self.assertGreater(s["sender"]["probes_sent"], primary_probes)
+        self.assertGreaterEqual(s["sender"]["probe_round"], 3)
+        self.assertEqual(s["center"]["unique_records"], 30)
+
+    def test_switch_does_not_wait_for_held_probe_timeout(self):
+        self.sim.set_limit("primary", 100)
+        self.sim.set_limit("backup", 700)
+        self.sim.start_batch(20)
+        wait_for(lambda: self.snap()["sender"]["probes_acked"] > 0, timeout=10)
+
+        # Park the next probe on the primary line, then switch away.  The
+        # switch must not block on the old probe's timeout.
+        self.sim.arm_hold("primary", "probe")
+        self.sim.switch_tunnel("primary")
+        wait_for(lambda: self.snap()["held"], timeout=10)
+        started = time.time()
+        self.sim.switch_tunnel("backup")
+        wait_for(
+            lambda: self.snap()["sender"]["confirmed_tunnel"] == "backup",
+            timeout=10,
+        )
+        self.assertLess(time.time() - started, 3.0)
+
+        # The parked probe's old receipt must not change the confirmed size.
+        limit = self.snap()["sender"]["confirmed_limit"]
+        self.sim.release_holds(self.snap()["held"][0]["id"])
+        time.sleep(0.5)
+        s = self.snap()
+        self.assertEqual(s["sender"]["confirmed_tunnel"], "backup")
+        self.assertEqual(s["sender"]["confirmed_limit"], limit)
+
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=30)
+        self.assertEqual(self.snap()["center"]["unique_records"], 20)
+
+    def test_switch_keeps_confirmed_progress_and_parked_ack_still_valid(self):
+        self.sim.set_limit("primary", 120)
+        self.sim.set_limit("backup", 900)
+        self.sim.start_batch(20)
+        wait_for(lambda: self.snap()["center"]["unique_records"] > 0, timeout=10)
+
+        self.sim.arm_hold("primary", "data_ack")
+        wait_for(lambda: self.snap()["held"], timeout=10)
+        confirmed_before = self.snap()["sender"]["confirmed"]
+        held = self.snap()["held"][0]
+        self.assertEqual(held["kind"], "data_ack")
+
+        self.sim.switch_tunnel("backup")
+        # Progress is preserved across the switch, not reset.
+        self.assertGreaterEqual(self.snap()["sender"]["confirmed"], confirmed_before)
+
+        # Release the receipt parked before the switch: it belongs to this
+        # batch, so it still confirms the records it names.
+        self.sim.release_holds(held["id"])
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=30)
+        s = self.snap()
+        self.assertEqual(s["center"]["unique_records"], 20)
+        self.assertEqual(s["sender"]["confirmed"], 20)
+        # The late receipt did not disturb the new line's confirmed size.
+        self.assertEqual(s["sender"]["confirmed_tunnel"], "backup")
+
+    def test_new_batch_right_after_switch_finishes_on_last_line_once(self):
+        self.sim.set_limit("primary", 100)
+        self.sim.set_limit("backup", 700)
+        self.sim.start_batch(30)
+        wait_for(lambda: self.snap()["center"]["unique_records"] > 0, timeout=10)
+
+        # Fire a switch and a fresh batch back to back, several times over.
+        for _ in range(3):
+            self.sim.switch_tunnel("backup")
+            self.sim.start_batch(24)
+            time.sleep(0.02)
+
+        wait_for(
+            lambda: self.snap()["sender"]["status"] == "done"
+            and self.snap()["center"]["unique_records"] >= 24,
+            timeout=40,
+        )
+        s = self.snap()
+        self.assertEqual(s["active_tunnel"], "backup")
+        self.assertEqual(s["sender"]["confirmed_tunnel"], "backup")
+        self.assertEqual(s["sender"]["confirmed"], 24)
+        # Each record of the last batch is registered exactly once: the ledger
+        # holds one entry per (batch, record), however many resends happened.
+        batch_id = s["sender"]["batch_id"]
+        last = [r for r in s["center"]["records"] if r["batch_id"] == batch_id]
+        self.assertEqual(sorted(r["record_id"] for r in last), list(range(1, 25)))
+        self.assertEqual(len(last), 24)
+        done_logs = [
+            e for e in s["events"]
+            if e["level"] == "ok" and f"批 {batch_id} 完成" in e["text"]
+        ]
+        self.assertEqual(len(done_logs), 1)
+
+    def test_old_batch_ack_cannot_confirm_new_batch_records(self):
+        self.sim.start_batch(10)
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=20)
+        old_batch = self.snap()["sender"]["batch_id"]
+
+        self.sim.start_batch(10)
+        self.assertNotEqual(self.snap()["sender"]["batch_id"], old_batch)
+        # Deliver a receipt that was in flight for the previous batch, naming
+        # record ids that also exist in the new batch.
+        self.sim._handle_data_ack(simmod.wire.DataAck(old_batch, tuple(range(1, 11))))
+        s = self.snap()
+        self.assertEqual(s["sender"]["confirmed"], 0)
+        self.assertEqual(s["sender"]["batch_id"], old_batch + 1)
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=20)
+        self.assertEqual(self.snap()["sender"]["confirmed"], 10)
+
 
 class ProtocolTest(unittest.TestCase):
     def test_roundtrip_all_packet_types(self):

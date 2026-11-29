@@ -16,7 +16,15 @@ Design rules enforced here:
 * when a data packet times out, the sender re-probes and re-chunks only the
   records the centre has not confirmed yet;
 * the centre registers each (batch, record) at most once, even if a resend
-  arrives with different chunk boundaries.
+  arrives with different chunk boundaries;
+* switches are serialised and last-wins: accepting a switch bumps an epoch,
+  cancels the in-flight probe/send immediately, and only a probe result
+  belonging to that epoch may update the size shown/sent afterwards.  Going
+  back to the previous line is another switch and is re-probed as well;
+* a switch never clears the confirmed progress of the batch being carried,
+  and a receipt parked before the switch is still honoured afterwards;
+* a batch is finalised (done/failed log) at most once, no matter how closely
+  a switch and a new batch are issued.
 """
 
 from __future__ import annotations
@@ -55,6 +63,8 @@ SEND_GAP = 0.05
 ACK_WAIT = 0.45
 MAX_WAVES = 8
 EVENT_LIMIT = 160
+#: How long a cancelled task is given to unwind before a new one is started.
+CANCEL_GRACE = 2.0
 
 STATUS_LABELS = {
     "idle": "待机",
@@ -135,16 +145,21 @@ class Simulation:
         # sender state
         self.status = "idle"
         self.batch_id = 0
+        self.batch_run = 0
         self.batch_records: list[wire.Record] = []
         self.confirmed_ids: set[int] = set()
         self.confirmed_limit: Optional[int] = None
         self.confirmed_tunnel: Optional[str] = None
+        #: Bumped whenever the operator last accepted a switch.  Only probe
+        #: results produced under the current value may be published.
+        self.switch_epoch = 0
         self.wave_no = 0
         self.wave_packets = 0
         self.probes_sent = 0
         self.probes_acked = 0
         self.probes_timed_out = 0
         self.stale_probe_acks = 0
+        self.stale_probe_results = 0
         self.data_acks_received = 0
         self.probe_round = 0
         self.probe_trace: list[dict] = []
@@ -158,6 +173,7 @@ class Simulation:
         # internal async state
         self._task: Optional[asyncio.Task] = None
         self._task_kind: Optional[str] = None
+        self._finalized: set[int] = set()
         self._probe_current: Optional[int] = None
         self._probe_awaiting = False
         self._probe_results: dict[int, wire.ProbeAck] = {}
@@ -166,6 +182,7 @@ class Simulation:
         self._held: list[HeldPacket] = []
         self._next_held_id = 1
         self._events: deque[dict] = deque(maxlen=EVENT_LIMIT)
+        self._closing = False
 
         self._event("info", "联调台就绪，两条隧道已绑定 UDP 端口")
 
@@ -178,6 +195,29 @@ class Simulation:
             )
 
     def close(self) -> None:
+        # Stop accepting new work, cancel any in-flight driver/probe on the
+        # loop and let it unwind, then close the sockets.
+        with self.lock:
+            self._closing = True
+
+        async def _shutdown() -> None:
+            self.switch_epoch += 1
+            await self._stop_task()
+            current = asyncio.current_task()
+            leftovers = [
+                t
+                for t in asyncio.all_tasks()
+                if t is not current and not t.done()
+            ]
+            for t in leftovers:
+                t.cancel()
+            if leftovers:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait(leftovers, timeout=0.3)
+
+        with contextlib.suppress(Exception):
+            self.runtime.submit(_shutdown(), timeout=2.0)
+
         self.edge.close()
         for tunnel in self.tunnels.values():
             if tunnel.center_probe is not None:
@@ -363,6 +403,11 @@ class Simulation:
 
     def _handle_data_ack(self, ack: wire.DataAck) -> None:
         with self.lock:
+            # Receipts are scoped to a batch.  A receipt still in flight when a
+            # new batch is started carries the old batch id, so it can never
+            # confirm same-numbered records of the new batch.  A receipt
+            # parked *before* a switch keeps its batch id too, so releasing it
+            # still confirms the records of the batch it belongs to.
             if ack.batch_id != self.batch_id or not self.batch_records:
                 self._event(
                     "stale", f"忽略过期数据回执（批 {ack.batch_id}）"
@@ -390,7 +435,7 @@ class Simulation:
             self._next_probe_id += 1
             return pid
 
-    async def _measure(self, tunnel: Tunnel) -> int:
+    async def _measure(self, tunnel: Tunnel, epoch: int) -> Optional[int]:
         """Probe the tunnel and return the largest acknowledged datagram size.
 
         Probes are padded to the size under test, so an ack means "a datagram
@@ -399,6 +444,10 @@ class Simulation:
         and then bisects upwards.  Only an ack for the probe currently being
         awaited is accepted; every other receipt is stale and cannot move the
         confirmed size.
+
+        The whole search is bound to the switch ``epoch`` that started it.  If
+        a newer switch is accepted while it is still running, the search stops
+        and returns ``None``: its partial result must never be shown or used.
         """
         loop = asyncio.get_running_loop()
         with self.lock:
@@ -409,11 +458,16 @@ class Simulation:
             # acknowledged.  Oversized probes are silently dropped.
             upper = MAX_LIMIT
 
-        async def attempt(size: int) -> bool:
+        def superseded() -> bool:
+            return self.switch_epoch != epoch
+
+        async def attempt(size: int) -> Optional[bool]:
             probe_id = self._new_probe_id()
             payload = wire.Probe(probe_id, size).encode()
 
             with self.lock:
+                if superseded():
+                    return None
                 self._probe_current = probe_id
                 self._probe_awaiting = True
                 self._probe_results.pop(probe_id, None)
@@ -433,6 +487,8 @@ class Simulation:
             deadline = loop.time() + PROBE_TIMEOUT
             ack: Optional[wire.ProbeAck] = None
             while loop.time() < deadline:
+                if superseded():
+                    break
                 # Clear the wake flag *before* inspecting the result slot so an
                 # ack that lands in between still leaves the flag set; a stale
                 # flag only costs one early wake-up, which the loop tolerates.
@@ -451,6 +507,17 @@ class Simulation:
             with self.lock:
                 self._probe_awaiting = False
                 ack = ack or self._probe_results.pop(probe_id, None)
+                if superseded():
+                    # Newer switch accepted meanwhile: this round no longer has
+                    # the right to publish a size, even if an ack did arrive.
+                    # It must not touch the trace either -- that belongs to the
+                    # newer round now.
+                    self.stale_probe_results += 1
+                    self._event(
+                        "stale",
+                        f"{tunnel.name}：探包 {size}B 属于已作废的探测轮次，结果丢弃",
+                    )
+                    return None
                 if ack is not None:
                     self.probes_acked += 1
                     self.probe_trace.append({"size": size, "ok": True})
@@ -469,7 +536,10 @@ class Simulation:
             # of times because a probe can be parked or find a transient loss.
             base_ok = False
             for _ in range(3):
-                if await attempt(MIN_LIMIT):
+                result = await attempt(MIN_LIMIT)
+                if result is None:
+                    return None
+                if result:
                     base_ok = True
                     break
             if not base_ok:
@@ -485,15 +555,21 @@ class Simulation:
             while hi - lo > 1 and steps < MAX_PROBE_STEPS:
                 steps += 1
                 mid = (lo + hi) // 2
-                if await attempt(mid):
+                result = await attempt(mid)
+                if result is None:
+                    return None
+                if result:
                     lo = mid
                 else:
                     hi = mid
             return lo
         finally:
             with self.lock:
-                self._probe_awaiting = False
-                self._probe_current = None
+                # Only clear the waiting slot if this round still owns it; a
+                # superseded round must not wipe a newer round's state.
+                if self.switch_epoch == epoch:
+                    self._probe_awaiting = False
+                    self._probe_current = None
 
     # ------------------------------- sending ------------------------------- #
 
@@ -521,13 +597,38 @@ class Simulation:
             packets.append(tuple(current))
         return packets
 
-    async def _run_batch(self, batch_id: int) -> None:
+    def _finalize(self, batch_id: int, status: str, summary: str) -> None:
+        """Publish a done/failed outcome for ``batch_id`` at most once.
+
+        A switch and a new batch can be queued so closely that the old driver
+        and its replacement both reach the end of the same batch.  The
+        ``_finalized`` set keeps the log/status transition idempotent.
+        """
+        with self.lock:
+            if batch_id in self._finalized:
+                return
+            self._finalized.add(batch_id)
+            if self.batch_id != batch_id:
+                return
+            self.status = status
+            self._event("ok" if status == "done" else "error", summary)
+
+    async def _run_batch(self, batch_id: int, epoch: int, run: int) -> None:
+        """Drive ``batch_id`` to completion on the line chosen by ``epoch``.
+
+        ``run`` identifies this driver: a switch restarts the driver with a new
+        run number so the superseded one can never finalise or overwrite the
+        outcome.  Confirmed progress is kept across restarts: each wave only
+        sends records the centre has not acknowledged yet.
+        """
         all_records = list(self.batch_records)
-        wave = 0
+        wave = self.wave_no
         try:
             while True:
                 with self.lock:
-                    if self.batch_id != batch_id:
+                    if self.batch_id != batch_id or self.batch_run != run:
+                        return
+                    if self.switch_epoch != epoch:
                         return
                     pending = [
                         r for r in all_records if r.record_id not in self.confirmed_ids
@@ -535,9 +636,9 @@ class Simulation:
                     if not pending:
                         break
                     if wave >= MAX_WAVES:
-                        self.status = "failed"
-                        self._event(
-                            "error",
+                        self._finalize(
+                            batch_id,
+                            "failed",
                             f"补发 {MAX_WAVES} 轮后仍有 {len(pending)} 条未确认，停止",
                         )
                         return
@@ -552,11 +653,14 @@ class Simulation:
                     "info",
                     f"第 {wave} 轮：在{tunnel.name}探测包长，待发/待补 {len(pending)} 条",
                 )
-                limit = await self._measure(tunnel)
+                limit = await self._measure(tunnel, epoch)
 
                 with self.lock:
-                    if self.batch_id != batch_id:
+                    if limit is None or self.batch_id != batch_id or self.batch_run != run:
                         return
+                    if self.switch_epoch != epoch:
+                        return
+                    # Only a probe from the current switch epoch gets published.
                     self.confirmed_limit = limit
                     self.confirmed_tunnel = tunnel.key
                     pending = [
@@ -565,9 +669,9 @@ class Simulation:
                     try:
                         packets = self.chunk(pending, limit)
                     except ValueError:
-                        self.status = "failed"
-                        self._event(
-                            "error",
+                        self._finalize(
+                            batch_id,
+                            "failed",
                             f"{tunnel.name} 确认包长 {limit}B 装不下单条记录，无法发送",
                         )
                         return
@@ -584,9 +688,11 @@ class Simulation:
                     with self.lock:
                         if (
                             self.batch_id != batch_id
+                            or self.batch_run != run
+                            or self.switch_epoch != epoch
                             or self.active_tunnel != tunnel.key
                         ):
-                            break
+                            return
                         nonce = (wave << 16) | index
                     packet = wire.DataPacket(batch_id, nonce, records)
                     self._transmit(
@@ -601,7 +707,11 @@ class Simulation:
                 deadline = asyncio.get_running_loop().time() + ACK_WAIT
                 while True:
                     with self.lock:
-                        if self.batch_id != batch_id:
+                        if (
+                            self.batch_id != batch_id
+                            or self.batch_run != run
+                            or self.switch_epoch != epoch
+                        ):
                             return
                         remaining = [
                             r
@@ -631,25 +741,32 @@ class Simulation:
                         f"第 {wave} 轮有 {len(remaining)} 条未确认，重新探测包长后只补发这些记录",
                     )
 
-            with self.lock:
-                if self.batch_id == batch_id:
-                    self.status = "done"
-                    self._event(
-                        "ok",
-                        f"批 {batch_id} 完成：{len(self.confirmed_ids)}/{len(all_records)} 条已确认",
-                    )
+            self._finalize(
+                batch_id,
+                "done",
+                f"批 {batch_id} 完成：{len(self.confirmed_ids)}/{len(all_records)} 条已确认",
+            )
         except asyncio.CancelledError:
             raise
 
-    async def _standalone_probe(self, tunnel: Tunnel) -> None:
+    async def _standalone_probe(self, tunnel: Tunnel, epoch: int) -> None:
         with self.lock:
             self.status = "probing"
             self._wake.clear()
-        limit = await self._measure(tunnel)
+        limit = await self._measure(tunnel, epoch)
+        if limit is None:
+            # A newer switch took over; it owns the panel state now.
+            return
         with self.lock:
+            if self.switch_epoch != epoch:
+                return
             self.confirmed_limit = limit
             self.confirmed_tunnel = tunnel.key
             self._event("ok", f"{tunnel.name}：本轮确认包长 {limit}B")
+            # A batch driver may have started while this probe ran.  It owns
+            # the status from here on; do not overwrite it with idle/done.
+            if self._task_kind == "batch" and self._task is not None and not self._task.done():
+                return
             if self.batch_records and len(self.confirmed_ids) >= len(self.batch_records):
                 self.status = "done"
             else:
@@ -658,51 +775,40 @@ class Simulation:
     # -------------------------------- control ------------------------------ #
 
     async def _stop_task(self) -> None:
+        """Cancel and unwind the current task.
+
+        The cancelled task is awaited, but only for a short grace period: a
+        probe that is parked/blocked must not make a switch wait out its full
+        timeout.  Any continuation it has left keeps running but is fenced off
+        by the ``run``/``epoch`` checks and can never publish anything.
+        """
         task = self._task
         self._task = None
         self._task_kind = None
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        if task is None or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception, asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=CANCEL_GRACE)
+
+    def _start_batch_driver(self, batch_id: int, epoch: int) -> None:
+        with self.lock:
+            self.batch_run += 1
+            run = self.batch_run
+        self._task = asyncio.create_task(self._run_batch(batch_id, epoch, run))
+        self._task_kind = "batch"
 
     async def _begin_batch(self, batch_id: int) -> None:
         await self._stop_task()
         with self.lock:
             if self.batch_id != batch_id:
                 return
-        self._task = asyncio.create_task(self._run_batch(batch_id))
-        self._task_kind = "batch"
-
-    async def _do_switch(self, key: str) -> None:
-        with self.lock:
-            self.active_tunnel = key
-            self.confirmed_limit = None
-            self.confirmed_tunnel = None
-            batch_id = self.batch_id
-            batch_running = (
-                self._task_kind == "batch"
-                and self._task is not None
-                and not self._task.done()
-                and self.batch_records is not None
-            )
-            self._event(
-                "info",
-                f"切线到{self.tunnels[key].name}，重新探测包长",
-            )
-        await self._stop_task()
-        if batch_running:
-            with self.lock:
-                self.status = "probing"
-            self._task = asyncio.create_task(self._run_batch(batch_id))
-            self._task_kind = "batch"
-        else:
-            self._task = asyncio.create_task(
-                self._standalone_probe(self.tunnels[key])
-            )
-            self._task_kind = "probe"
+            epoch = self.switch_epoch
+        self._start_batch_driver(batch_id, epoch)
 
     async def _do_reset(self) -> None:
+        with self.lock:
+            self.switch_epoch += 1
         await self._stop_task()
         with self.lock:
             self.status = "idle"
@@ -716,6 +822,7 @@ class Simulation:
             self.probes_acked = 0
             self.probes_timed_out = 0
             self.stale_probe_acks = 0
+            self.stale_probe_results = 0
             self.data_acks_received = 0
             self.probe_round = 0
             self.probe_trace = []
@@ -764,9 +871,80 @@ class Simulation:
         return batch_id
 
     def switch_tunnel(self, key: str) -> None:
+        """Accept a switch synchronously; the last accepted switch wins.
+
+        Changing the active line and bumping the switch epoch happen right
+        away, under the lock.  Everything that follows (cancelling the old
+        probe, re-probing, resuming the batch) is fenced by that epoch, so a
+        newer switch invalidates this one's partial results and never waits
+        for an old probe to time out.
+        """
         if key not in self.tunnels:
             raise ValueError(f"未知隧道 {key}")
-        self.runtime.schedule(self._do_switch(key))
+        with self.lock:
+            epoch = self._accept_switch(key)
+        if epoch is None:
+            return
+        self.runtime.schedule(self._switch_on_loop(key, epoch))
+
+    def _accept_switch(self, key: str) -> Optional[int]:
+        """Update the line/epoch under the lock and return the epoch.
+
+        Must be called with ``self.lock`` held (it re-enters safely).  Returns
+        ``None`` when the simulation is shutting down.
+        """
+        with self.lock:
+            if self._closing:
+                return None
+            self.switch_epoch += 1
+            self.active_tunnel = key
+            # The old size belongs to the old line / old probe round: it must
+            # not be shown or used for the next resend.
+            self.confirmed_limit = None
+            self.confirmed_tunnel = None
+            self._probe_awaiting = False
+            self._probe_current = None
+            self._probe_results.clear()
+            if self.batch_records and len(self.confirmed_ids) < len(self.batch_records):
+                self.status = "probing"
+            self._event(
+                "info",
+                f"切线到{self.tunnels[key].name}，重新探测包长",
+            )
+            return self.switch_epoch
+
+    async def _switch_on_loop(self, key: str, epoch: int) -> None:
+        with self.lock:
+            # A batch with unconfirmed records is carried over the new line;
+            # a finished/idle panel just re-probes so the display is fresh.
+            resume_batch = bool(
+                self.batch_records
+                and len(self.confirmed_ids) < len(self.batch_records)
+            )
+            batch_id = self.batch_id
+        await self._stop_task()
+        with self.lock:
+            # A newer switch/reset/new batch accepted meanwhile wins.
+            if self.switch_epoch != epoch:
+                return
+            if self._task is not None and not self._task.done():
+                # A new batch was started while this switch was unwinding.  Its
+                # driver already runs under the current epoch and line, so it
+                # owns the work; do not orphan it with a standalone probe.
+                return
+            if (
+                resume_batch
+                and self.batch_id == batch_id
+                and self.batch_records
+                and len(self.confirmed_ids) < len(self.batch_records)
+            ):
+                self.status = "probing"
+                self._start_batch_driver(batch_id, epoch)
+            else:
+                self._task = asyncio.create_task(
+                    self._standalone_probe(self.tunnels[key], epoch)
+                )
+                self._task_kind = "probe"
 
     def set_limit(self, key: str, limit: int) -> None:
         if key not in self.tunnels:
@@ -885,6 +1063,7 @@ class Simulation:
                     "probes_acked": self.probes_acked,
                     "probes_timed_out": self.probes_timed_out,
                     "stale_probe_acks": self.stale_probe_acks,
+                    "stale_probe_results": self.stale_probe_results,
                     "data_acks": self.data_acks_received,
                     "probe_round": self.probe_round,
                     "probe_trace": list(self.probe_trace),

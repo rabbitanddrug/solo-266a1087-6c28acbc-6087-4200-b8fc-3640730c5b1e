@@ -8,6 +8,10 @@ services:
     environment:
       PORT: "8000"
     restart: unless-stopped
+    # The simulation binds ephemeral UDP sockets on the loopback interface and
+    # keeps all state in-process; no extra mounts or network privileges are
+    # needed.  Run a single replica: two containers would have separate state.
+    stop_grace_period: 10s
     healthcheck:
       test:
         - CMD

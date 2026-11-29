@@ -139,7 +139,7 @@ function senderMetrics(s) {
     </div>
     <div class="metric">
       <div class="k">迟到探包回执（忽略）</div>
-      <div class="v">${s.stale_probe_acks}</div>
+      <div class="v">${s.stale_probe_acks} <small>· 作废轮次 ${s.stale_probe_results || 0}</small></div>
     </div>
     <div class="metric">
       <div class="k">数据回执</div>

@@ -1,0 +1,10 @@
+.git
+.gitignore
+.dockerignore
+__pycache__
+*.pyc
+.venv
+venv
+tests
+*.log
+.DS_Store
